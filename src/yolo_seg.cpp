@@ -24,7 +24,7 @@ struct Candidate {
     int class_id = -1;
     float score = 0.0F;
     cv::Rect2f box;
-    std::vector<float> mask_coeffs;
+    int index;
 };
 
 Prepared preprocess(const cv::Mat& bgr, int size) {
@@ -35,23 +35,17 @@ Prepared preprocess(const cv::Mat& bgr, int size) {
     const int pad_x = (size - w) / 2;
     const int pad_y = (size - h) / 2;
 
-    cv::Mat resized;
-    cv::resize(bgr, resized, cv::Size(w, h));
-    cv::Mat canvas(size, size, CV_8UC3, cv::Scalar(114, 114, 114));
-    resized.copyTo(canvas(cv::Rect(pad_x, pad_y, w, h)));
-
-    cv::Mat rgb;
-    cv::cvtColor(canvas, rgb, cv::COLOR_BGR2RGB);
-    rgb.convertTo(rgb, CV_32FC3, 1.0 / 255.0);
-
-    std::vector<cv::Mat> channels;
-    cv::split(rgb, channels);
+    cv::Mat canvas(size, size, CV_8UC3, cv::Scalar::all(114));
+    cv::resize(bgr, canvas(cv::Rect(pad_x, pad_y, w, h)), {w, h});
+    cv::Mat normalized;
+    canvas.convertTo(normalized, CV_32FC3, 1.0 / 255.0);
     const size_t plane = static_cast<size_t>(size) * size;
     std::vector<float> tensor(plane * 3);
-    for (int i = 0; i < 3; ++i) {
-        std::copy(channels[i].begin<float>(), channels[i].end<float>(),
-                  tensor.begin() + i * plane);
-    }
+    // BGR 三通道直接写到 RGB 的 CHW 缓冲区。
+    cv::Mat channels[3];
+    for (int i = 0; i < 3; ++i)
+        channels[i] = cv::Mat(size, size, CV_32F, tensor.data() + (2 - i) * plane);
+    cv::split(normalized, channels);
     return {std::move(tensor), {size, size, pad_x, pad_y, gain}};
 }
 
@@ -88,6 +82,7 @@ YoloSegDetector::YoloSegDetector(const std::string& engine_path,
 }
 
 std::vector<Detection> YoloSegDetector::infer(const cv::Mat& bgr, float* inference_ms) {
+    CV_Assert(!bgr.empty() && bgr.type() == CV_8UC3);
     const Prepared input = preprocess(bgr, config_.imgsz);
     const auto start = std::chrono::steady_clock::now();
     const std::vector<TensorOutput> outputs = engine_.infer(input.tensor);
@@ -111,6 +106,9 @@ std::vector<Detection> YoloSegDetector::infer(const cv::Mat& bgr, float* inferen
         return pred.data[static_cast<size_t>(channel) * kCandidates + index];
     };
 
+    const cv::Rect2f image(input.box.pad_x, input.box.pad_y,
+                           std::round(bgr.cols * input.box.gain),
+                           std::round(bgr.rows * input.box.gain));
     std::vector<Candidate> candidates;
     for (int i = 0; i < kCandidates; ++i) {
         int class_id = 0;
@@ -122,7 +120,7 @@ std::vector<Detection> YoloSegDetector::infer(const cv::Mat& bgr, float* inferen
                 class_id = c;
             }
         }
-        if (score < config_.conf) {
+        if (!std::isfinite(score) || score < config_.conf) {
             continue;
         }
 
@@ -130,32 +128,20 @@ std::vector<Detection> YoloSegDetector::infer(const cv::Mat& bgr, float* inferen
         const float cy = prediction(1, i);
         const float w = prediction(2, i);
         const float h = prediction(3, i);
-        Candidate candidate;
-        candidate.class_id = class_id;
-        candidate.score = score;
-        candidate.box = cv::Rect2f(cx - w / 2.0F, cy - h / 2.0F, w, h);
-        candidate.mask_coeffs.resize(kProtos);
-        for (int c = 0; c < kProtos; ++c) {
-            candidate.mask_coeffs[c] = prediction(4 + kClasses + c, i);
-        }
-        candidates.push_back(std::move(candidate));
+        if (!(w > 0 && h > 0) || !std::isfinite(cx) || !std::isfinite(cy) ||
+            !std::isfinite(w) || !std::isfinite(h)) continue;
+        const cv::Rect2f box(cx - w / 2, cy - h / 2, w, h);
+        if (!(box & image).empty()) candidates.push_back({class_id, score, box, i});
     }
 
     std::sort(candidates.begin(), candidates.end(),
               [](const Candidate& a, const Candidate& b) { return a.score > b.score; });
     std::vector<Candidate> kept;
-    for (size_t i = 0; i < candidates.size(); ++i) {
-        bool keep = true;
-        for (size_t j = 0; j < i; ++j) {
-            if (candidates[i].class_id == candidates[j].class_id &&
-                iou(candidates[i].box, candidates[j].box) > config_.iou) {
-                keep = false;
-                break;
-            }
-        }
-        if (keep) {
-            kept.push_back(candidates[i]);
-        }
+    for (const auto& box : candidates) {
+        // 已被抑制的候选不能继续淘汰其他方块。
+        if (std::none_of(kept.begin(), kept.end(), [&](const Candidate& other) {
+                return box.class_id == other.class_id && iou(box.box, other.box) > config_.iou;
+            })) kept.push_back(box);
     }
 
     constexpr int kInput = 640;
@@ -163,12 +149,10 @@ std::vector<Detection> YoloSegDetector::infer(const cv::Mat& bgr, float* inferen
     constexpr float kScale = static_cast<float>(kProtoSize) / kInput;
     std::vector<Detection> result;
     for (const Candidate& candidate : kept) {
-        const int x1 = std::clamp(static_cast<int>(candidate.box.x), 0, kInput - 1);
-        const int y1 = std::clamp(static_cast<int>(candidate.box.y), 0, kInput - 1);
-        const int x2 = std::clamp(static_cast<int>(candidate.box.x + candidate.box.width),
-                                  x1 + 1, kInput);
-        const int y2 = std::clamp(static_cast<int>(candidate.box.y + candidate.box.height),
-                                  y1 + 1, kInput);
+        const auto box = candidate.box & image;
+        const int x1 = static_cast<int>(box.x), y1 = static_cast<int>(box.y);
+        const int x2 = std::max(x1 + 1, static_cast<int>(box.x + box.width));
+        const int y2 = std::max(y1 + 1, static_cast<int>(box.y + box.height));
         const int px1 = std::clamp(static_cast<int>(std::floor(x1 * kScale)), 0, kProtoSize - 1);
         const int py1 = std::clamp(static_cast<int>(std::floor(y1 * kScale)), 0, kProtoSize - 1);
         const int px2 = std::clamp(static_cast<int>(std::ceil(x2 * kScale)), px1 + 1,
@@ -176,13 +160,16 @@ std::vector<Detection> YoloSegDetector::infer(const cv::Mat& bgr, float* inferen
         const int py2 = std::clamp(static_cast<int>(std::ceil(y2 * kScale)), py1 + 1,
                                    kProtoSize);
 
+        float coeffs[kProtos];
+        for (int c = 0; c < kProtos; ++c)
+            coeffs[c] = prediction(4 + kClasses + c, candidate.index);
         cv::Mat mask_prob(py2 - py1, px2 - px1, CV_32F);
         for (int y = 0; y < mask_prob.rows; ++y) {
             for (int x = 0; x < mask_prob.cols; ++x) {
                 const int index = (py1 + y) * kProtoSize + px1 + x;
                 float value = 0.0F;
                 for (int c = 0; c < kProtos; ++c) {
-                    value += candidate.mask_coeffs[c] *
+                    value += coeffs[c] *
                              proto.data[static_cast<size_t>(c) * kProtoSize * kProtoSize + index];
                 }
                 mask_prob.at<float>(y, x) = 1.0F / (1.0F + std::exp(-value));
@@ -209,7 +196,7 @@ std::vector<Detection> YoloSegDetector::infer(const cv::Mat& bgr, float* inferen
         detection.object_mask = cv::Mat::zeros(bgr.size(), CV_8UC1);
         cv::Mat target = detection.object_mask(cv::Rect(bx, by, bw, bh));
         cv::compare(resized, 0.5F, target, cv::CMP_GT);
-        detection.has_mask = cv::countNonZero(detection.object_mask) > 0;
+        detection.has_mask = cv::countNonZero(target) > 0;
         result.push_back(std::move(detection));
     }
     return result;
