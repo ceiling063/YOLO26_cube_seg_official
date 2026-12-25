@@ -31,7 +31,7 @@ std::vector<char> read_engine(const std::string& path) {
     const std::streamsize size = input.tellg();
     input.seekg(0);
     std::vector<char> data(static_cast<size_t>(size));
-    input.read(data.data(), size);
+    if (!input.read(data.data(), size)) throw std::runtime_error("engine 文件读取不完整: " + path);
     return data;
 }
 
@@ -64,7 +64,6 @@ struct TensorRTEngine::Impl {
     };
 
     Logger logger;
-    std::vector<char> serialized;
     nvinfer1::IRuntime* runtime = nullptr;
     nvinfer1::ICudaEngine* engine = nullptr;
     nvinfer1::IExecutionContext* context = nullptr;
@@ -95,7 +94,7 @@ struct TensorRTEngine::Impl {
     }
 
     void initialize(const std::string& path) {
-        serialized = read_engine(path);
+        const auto serialized = read_engine(path);
         initLibNvInferPlugins(&logger, "");
         runtime = nvinfer1::createInferRuntime(logger);
         if (!runtime) {
@@ -112,7 +111,7 @@ struct TensorRTEngine::Impl {
         check_cuda(cudaStreamCreate(&stream), "cudaStreamCreate");
 
         for (int i = 0; i < engine->getNbIOTensors(); ++i) {
-            Binding binding;
+            Binding& binding = bindings.emplace_back();
             binding.name = engine->getIOTensorName(i);
             binding.input =
                 engine->getTensorIOMode(binding.name.c_str()) == nvinfer1::TensorIOMode::kINPUT;
@@ -133,13 +132,14 @@ struct TensorRTEngine::Impl {
                 height = 640;
             }
             check_cuda(cudaMalloc(&binding.device, binding.volume * sizeof(float)), "cudaMalloc");
-            context->setTensorAddress(binding.name.c_str(), binding.device);
-            bindings.push_back(std::move(binding));
+            if (!context->setTensorAddress(binding.name.c_str(), binding.device))
+                throw std::runtime_error("绑定 tensor 失败: " + binding.name);
         }
     }
 
     std::vector<TensorOutput> run(const std::vector<float>& input_chw) {
         Binding& input_binding = input();
+        if (input_chw.size() != input_binding.volume) throw std::runtime_error("输入张量长度不匹配");
         check_cuda(cudaMemcpyAsync(input_binding.device, input_chw.data(),
                                    input_binding.volume * sizeof(float),
                                    cudaMemcpyHostToDevice, stream),

@@ -63,6 +63,9 @@ ModelConfig load_model_config(const std::string& yaml_path) {
             config.iou = std::stof(value);
         }
     }
+    if (config.imgsz <= 0 || !(config.conf >= 0 && config.conf <= 1) ||
+        !(config.iou >= 0 && config.iou <= 1))
+        throw std::runtime_error("model.yaml: imgsz 必须为正，conf 和 iou 必须在 [0,1]");
     return config;
 }
 

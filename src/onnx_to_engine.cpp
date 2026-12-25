@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -50,6 +51,8 @@ Options parse_args(int argc, char** argv) {
             options.engine = value("--engine");
         } else if (arg == "--workspace-mb") {
             const std::size_t mb = static_cast<std::size_t>(std::stoull(value("--workspace-mb")));
+            if (!mb || mb > std::numeric_limits<std::size_t>::max() / 1048576)
+                throw std::runtime_error("--workspace-mb 超出有效范围");
             options.workspace_bytes = mb * 1024ULL * 1024ULL;
         } else if (arg == "--no-fp16") {
             options.fp16 = false;
@@ -132,6 +135,7 @@ int main(int argc, char** argv) {
         }
         output.write(static_cast<const char*>(serialized->data()),
                      static_cast<std::streamsize>(serialized->size()));
+        output.close();
         if (!output) {
             throw std::runtime_error("写入 engine 失败: " + options.engine);
         }

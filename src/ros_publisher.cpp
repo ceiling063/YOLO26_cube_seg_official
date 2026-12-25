@@ -38,18 +38,9 @@ RosPublisher::RosPublisher(const std::string& frame_id,
 }
 
 RosPublisher::~RosPublisher() {
-    if (!impl_) {
-        return;
-    }
-    if (impl_->pose_pub) {
-        impl_->pose_pub.reset();
-    }
-    if (impl_->meta_pub) {
-        impl_->meta_pub.reset();
-    }
-    if (impl_->node) {
-        impl_->node.reset();
-    }
+    impl_->pose_pub.reset();
+    impl_->meta_pub.reset();
+    impl_->node.reset();
     if (impl_->owns_context && rclcpp::ok()) {
         rclcpp::shutdown();
     }
@@ -91,18 +82,16 @@ void RosPublisher::publish(const std::vector<Detection>& detections,
         item["class_name"] = detection.class_name;
         item["score"] = detection.score;
         if (detection.class_name == "sky") {
+            item["top_state_valid"] = detection.top.valid;
             item["top_state"] = detection.top.state;
             item["top_confidence"] = detection.top.confidence;
         } else {
+            item["top_state_valid"] = nullptr;
             item["top_state"] = nullptr;
             item["top_confidence"] = nullptr;
         }
-        nlohmann::json bbox = nlohmann::json::array();
-        bbox.push_back(detection.box_xyxy.x);
-        bbox.push_back(detection.box_xyxy.y);
-        bbox.push_back(detection.box_xyxy.x + detection.box_xyxy.width);
-        bbox.push_back(detection.box_xyxy.y + detection.box_xyxy.height);
-        item["bbox_xyxy"] = std::move(bbox);
+        const auto& box = detection.box_xyxy;
+        item["bbox_xyxy"] = {box.x, box.y, box.x + box.width, box.y + box.height};
         item["position_m"] = {
             {"valid", true},
             {"x", detection.position.x},

@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -159,19 +160,20 @@ Options parse_args(int argc, char** argv) {
     if (options.engine.empty() || options.manifest.empty()) {
         throw std::runtime_error("--engine 和 --manifest 为必填");
     }
-    if (options.min_depth_m <= 0.0F ||
-        options.max_depth_m <= options.min_depth_m) {
+    if (!(options.min_depth_m > 0 && options.max_depth_m > options.min_depth_m &&
+          std::isfinite(options.max_depth_m))) {
         throw std::runtime_error("深度范围必须满足 0 < min-depth < max-depth");
     }
-    if (options.core_distance_ratio < 0.0F ||
-        options.core_distance_ratio > 1.0F) {
+    if (!(options.core_distance_ratio >= 0 && options.core_distance_ratio <= 1)) {
         throw std::runtime_error("--core-distance-ratio 必须在 [0, 1] 范围内");
     }
     if (options.min_depth_points < 1) {
         throw std::runtime_error("--min-depth-points 必须大于 0");
     }
-    if (options.top.top_band_ratio <= 0.0F ||
-        options.top.top_band_ratio > 1.0F) {
+    if (!(0 <= options.top.blue_dominance && options.top.blue_dominance < options.top.red_dominance &&
+          options.top.red_dominance <= 1))
+        throw std::runtime_error("颜色阈值必须满足 0 <= blue < red <= 1");
+    if (!(options.top.top_band_ratio > 0 && options.top.top_band_ratio <= 1)) {
         throw std::runtime_error("--top-band-ratio 必须在 (0, 1] 范围内");
     }
     return options;
