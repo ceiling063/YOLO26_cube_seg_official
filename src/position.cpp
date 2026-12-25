@@ -10,10 +10,7 @@
 namespace cube {
 namespace {
 
-cv::Mat central_mask(const cv::Mat& object_mask, float distance_ratio) {
-    cv::Mat binary;
-    cv::compare(object_mask, 0, binary, cv::CMP_GT);
-    binary.convertTo(binary, CV_8U, 255.0);
+cv::Mat central_mask(const cv::Mat& binary, float distance_ratio) {
     if (distance_ratio <= 0.0F) {
         return binary;
     }
@@ -34,20 +31,11 @@ cv::Mat central_mask(const cv::Mat& object_mask, float distance_ratio) {
     return core;
 }
 
-float median(std::vector<float> values) {
-    if (values.empty()) {
-        return 0.0F;
-    }
+float median(std::vector<float>& values) {
     const size_t middle = values.size() / 2;
     std::nth_element(values.begin(), values.begin() + middle, values.end());
     return values[middle];
 }
-
-struct Point3f {
-    float x;
-    float y;
-    float z;
-};
 
 }  // namespace
 
@@ -58,22 +46,26 @@ PositionEstimate estimate_position_from_xyz(const cv::Mat& xyz_map, const cv::Ma
     if (xyz_map.depth() != CV_32F || (channels != 3 && channels != 4)) {
         throw std::runtime_error("XYZ 点云必须是 CV_32FC3 或 CV_32FC4");
     }
-    if (object_mask.size() != xyz_map.size()) {
-        throw std::runtime_error("实例 mask 尺寸与 XYZ 点云不一致");
+    if (object_mask.size() != xyz_map.size() || object_mask.type() != CV_8UC1) {
+        throw std::runtime_error("实例 mask 必须是与 XYZ 同尺寸的 CV_8UC1");
     }
 
     PositionEstimate result;
-    const cv::Mat core = central_mask(object_mask, core_distance_ratio);
-    if (cv::countNonZero(core) == 0) {
+    CV_Assert(min_valid_points > 0 && core_distance_ratio >= 0 && core_distance_ratio <= 1);
+    cv::Rect roi = cv::boundingRect(object_mask);
+    if (roi.empty()) {
         result.reason = "目标 mask 为空";
         return result;
     }
-
-    std::vector<Point3f> points;
-    points.reserve(static_cast<size_t>(cv::countNonZero(core)));
+    // 留出原图的一圈背景，保持距离变换在贴边目标上的语义。
+    roi = (roi + cv::Size(2, 2) - cv::Point(1, 1)) & cv::Rect(cv::Point(), xyz_map.size());
+    const cv::Mat core = central_mask(object_mask(roi), core_distance_ratio);
+    const cv::Mat xyz = xyz_map(roi);
+    std::vector<cv::Vec3f> points;
+    points.reserve(cv::countNonZero(core));
     for (int y = 0; y < core.rows; ++y) {
         const auto* mask_row = core.ptr<uchar>(y);
-        const float* xyz_row = xyz_map.ptr<float>(y);
+        const float* xyz_row = xyz.ptr<float>(y);
         for (int x = 0; x < core.cols; ++x) {
             if (mask_row[x] == 0) {
                 continue;
@@ -101,60 +93,40 @@ PositionEstimate estimate_position_from_xyz(const cv::Mat& xyz_map, const cv::Ma
         return result;
     }
 
-    std::vector<float> xs;
-    std::vector<float> ys;
-    std::vector<float> zs;
-    xs.reserve(points.size());
-    ys.reserve(points.size());
-    zs.reserve(points.size());
-    for (const Point3f& point : points) {
-        xs.push_back(point.x);
-        ys.push_back(point.y);
-        zs.push_back(point.z);
-    }
-    const Point3f center{median(xs), median(ys), median(zs)};
-
+    // 复用临时数组，不能直接对 radial 做 nth_element，否则点和半径会错位。
+    std::vector<float> scratch(points.size());
+    auto center_of = [&]() {
+        cv::Vec3f center;
+        scratch.resize(points.size());
+        for (int axis = 0; axis < 3; ++axis) {
+            for (size_t i = 0; i < points.size(); ++i) scratch[i] = points[i][axis];
+            center[axis] = median(scratch);
+        }
+        return center;
+    };
+    auto center = center_of();
     std::vector<float> radial;
     radial.reserve(points.size());
-    for (const Point3f& point : points) {
-        const float dx = point.x - center.x;
-        const float dy = point.y - center.y;
-        const float dz = point.z - center.z;
-        radial.push_back(std::sqrt(dx * dx + dy * dy + dz * dz));
+    for (const auto& point : points) {
+        const auto d = point - center;
+        radial.push_back(std::sqrt(d.dot(d)));
     }
-
-    const float median_radial = median(radial);
-    std::vector<float> deviations;
-    deviations.reserve(radial.size());
-    for (const float value : radial) {
-        deviations.push_back(std::abs(value - median_radial));
-    }
-    const float mad = median(deviations);
-    const float cutoff = median_radial + 3.0F * 1.4826F * std::max(mad, 1e-3F);
-
-    std::vector<Point3f> filtered;
-    filtered.reserve(points.size());
+    scratch = radial;
+    const float radius = median(scratch);
+    for (float& v : scratch) v = std::abs(v - radius);
+    const float cutoff = radius + 3.0F * 1.4826F * std::max(median(scratch), 1e-3F);
+    size_t kept = 0;
     for (size_t i = 0; i < points.size(); ++i) {
-        if (radial[i] <= cutoff) {
-            filtered.push_back(points[i]);
-        }
+        if (radial[i] <= cutoff) points[kept++] = points[i];
     }
-    if (static_cast<int>(filtered.size()) >= min_valid_points) {
-        points = std::move(filtered);
-    }
-
-    xs.clear();
-    ys.clear();
-    zs.clear();
-    for (const Point3f& point : points) {
-        xs.push_back(point.x);
-        ys.push_back(point.y);
-        zs.push_back(point.z);
+    if (kept >= static_cast<size_t>(min_valid_points) && kept < points.size()) {
+        points.resize(kept);
+        center = center_of();
     }
     result.valid = true;
-    result.x = median(xs);
-    result.y = median(ys);
-    result.z = median(zs);
+    result.x = center[0];
+    result.y = center[1];
+    result.z = center[2];
     result.distance_m =
         std::sqrt(result.x * result.x + result.y * result.y + result.z * result.z);
     result.valid_point_count = static_cast<int>(points.size());
