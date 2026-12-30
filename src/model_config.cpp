@@ -1,4 +1,5 @@
 #include "model_config.hpp"
+#include "parse_number.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -41,8 +42,8 @@ ModelConfig load_model_config(const std::string& yaml_path) {
     ModelConfig config;
     std::string line;
     while (std::getline(input, line)) {
-        line = trim(line);
-        if (line.empty() || line.front() == '#') {
+        line = trim(line.substr(0, line.find('#')));
+        if (line.empty()) {
             continue;
         }
 
@@ -54,15 +55,19 @@ ModelConfig load_model_config(const std::string& yaml_path) {
         const std::string value = unquote(line.substr(colon + 1));
 
         if (is_number(key)) {
-            config.classes[std::stoi(key)] = value;
+            const int id = parse_number<int>("class id", key);
+            if (!config.classes.emplace(id, value).second)
+                throw std::runtime_error("model.yaml 重复的类别编号 " + key);
         } else if (key == "imgsz") {
-            config.imgsz = std::stoi(value);
+            config.imgsz = parse_number<int>(key, value);
         } else if (key == "conf") {
-            config.conf = std::stof(value);
+            config.conf = parse_number<float>(key, value);
         } else if (key == "iou") {
-            config.iou = std::stof(value);
+            config.iou = parse_number<float>(key, value);
         }
     }
+    if (config.classes != std::map<int, std::string>{{0, "blue"}, {1, "red"}, {2, "sky"}})
+        throw std::runtime_error("model.yaml 类别应为 0 blue、1 red、2 sky");
     if (config.imgsz <= 0 || !(config.conf >= 0 && config.conf <= 1) ||
         !(config.iou >= 0 && config.iou <= 1))
         throw std::runtime_error("model.yaml: imgsz 必须为正，conf 和 iou 必须在 [0,1]");

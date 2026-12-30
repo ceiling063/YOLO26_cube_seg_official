@@ -12,7 +12,7 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
-set(TENSORRT_ROOT "/home/ceiling/tools/TensorRT-10.16.1" CACHE PATH "TensorRT SDK root")
+set(TENSORRT_ROOT "/usr/local/cuda-12.8" CACHE PATH "TensorRT SDK root (TRT 11 in CUDA 12.8 by default; TRT 10 at ~/tools/TensorRT-10.16.1)")
 set(ZED_ROOT "/usr/local/zed" CACHE PATH "ZED SDK root")
 
 find_package(OpenCV REQUIRED)
@@ -21,13 +21,14 @@ find_path(NLOHMANN_JSON_INCLUDE_DIR nlohmann/json.hpp REQUIRED)
 
 find_path(TENSORRT_INCLUDE_DIR NvInfer.h
     HINTS "${TENSORRT_ROOT}/include" "${TENSORRT_ROOT}/include/x86_64-linux-gnu"
+          "${TENSORRT_ROOT}/targets/x86_64-linux/include"
     NO_DEFAULT_PATH)
 find_library(TENSORRT_NVINFER_LIBRARY nvinfer
-    HINTS "${TENSORRT_ROOT}/lib" NO_DEFAULT_PATH)
+    HINTS "${TENSORRT_ROOT}/lib" "${TENSORRT_ROOT}/lib64" NO_DEFAULT_PATH)
 find_library(TENSORRT_PLUGIN_LIBRARY nvinfer_plugin
-    HINTS "${TENSORRT_ROOT}/lib" NO_DEFAULT_PATH)
+    HINTS "${TENSORRT_ROOT}/lib" "${TENSORRT_ROOT}/lib64" NO_DEFAULT_PATH)
 find_library(TENSORRT_ONNXPARSER_LIBRARY nvonnxparser
-    HINTS "${TENSORRT_ROOT}/lib" NO_DEFAULT_PATH)
+    HINTS "${TENSORRT_ROOT}/lib" "${TENSORRT_ROOT}/lib64" NO_DEFAULT_PATH)
 find_path(ZED_INCLUDE_DIR sl/Camera.hpp
     HINTS "${ZED_ROOT}/include" NO_DEFAULT_PATH)
 find_library(ZED_SL_LIBRARY sl_zed
@@ -35,9 +36,9 @@ find_library(ZED_SL_LIBRARY sl_zed
 find_library(ZED_AI_LIBRARY sl_ai
     HINTS "${ZED_ROOT}/lib" NO_DEFAULT_PATH)
 
-if(NOT TENSORRT_INCLUDE_DIR OR NOT TENSORRT_NVINFER_LIBRARY OR
+if(NOT TENSORRT_INCLUDE_DIR OR NOT TENSORRT_NVINFER_LIBRARY OR NOT TENSORRT_PLUGIN_LIBRARY OR
    NOT TENSORRT_ONNXPARSER_LIBRARY)
-    message(FATAL_ERROR "TensorRT C++ SDK/ONNX parser not found under ${TENSORRT_ROOT}")
+    message(FATAL_ERROR "TensorRT C++ SDK, plugins or ONNX parser missing under ${TENSORRT_ROOT}")
 endif()
 if(NOT ZED_INCLUDE_DIR OR NOT ZED_SL_LIBRARY)
     message(FATAL_ERROR "ZED SDK not found under ${ZED_ROOT}")
@@ -71,7 +72,11 @@ target_compile_options(yolo26_deploy_core PRIVATE -Wall -Wextra -Wpedantic -Wno-
 set(CUBE_ENABLE_ROS2 OFF)
 if(ENABLE_ROS2)
     if(EXISTS "/opt/ros/humble/share/rclcpp/cmake/rclcppConfig.cmake")
-        list(APPEND CMAKE_PREFIX_PATH "/opt/ros/humble")
+        # Humble 依赖系统 fmt 和 ament，避免从 Conda 的 PATH 混入不匹配的库。
+        list(APPEND CMAKE_PREFIX_PATH "/opt/ros/humble" "/usr")
+        if(NOT DEFINED Python3_EXECUTABLE)
+            set(Python3_EXECUTABLE /usr/bin/python3)
+        endif()
     endif()
     find_package(rclcpp QUIET)
     find_package(geometry_msgs QUIET)
@@ -86,6 +91,7 @@ endif()
 
 add_executable(yolo26_onnx_to_engine src/onnx_to_engine.cpp)
 target_include_directories(yolo26_onnx_to_engine PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
     "${TENSORRT_INCLUDE_DIR}"
     "${CUDAToolkit_INCLUDE_DIRS}"
 )

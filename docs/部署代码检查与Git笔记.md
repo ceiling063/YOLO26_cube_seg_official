@@ -30,4 +30,10 @@ git diff --cached
 git commit -m '调整点云定位'
 ```
 
-`f60f70c` 是本次优化前的基线，已含精简版 sky_top。要查看旧版而不覆盖当前代码：`git show f60f70c:src/position.cpp`。回退某次提交前先提交或暂存未保存改动，再用 `git revert 提交号`，之后重新构建。仓库仅在本机，不是异机备份；模型和数据需另行备份。
+`f60f70c` 是本次优化前的基线，已含精简版 sky_top。要查看旧版而不覆盖当前代码，可运行 `git show f60f70c:src/position.cpp`。回退某次提交前先提交或暂存未保存改动，再用 `git revert 提交号`，之后重新构建。
+
+## 2026-12-30 更新
+
+部署代码、文档和模型 YAML 由 GitHub 的 `main` 分支管理。执行 `git push origin main` 后，用 `git rev-parse HEAD` 和 `git ls-remote origin refs/heads/main` 核对提交号。权重、引擎、训练数据和录像另行保管。
+
+第三版的掩膜还原已改用原图坐标对齐，离线对比见[仓库首页](../README.md)。`bash tests/check.sh` 现覆盖小数边界、顶面状态和错误配置。重新编译后可用 `bash scripts/run_zed.sh --check` 做无相机推理自检。

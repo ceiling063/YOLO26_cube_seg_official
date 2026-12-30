@@ -18,8 +18,8 @@ public:
     std::vector<Detection> infer(const cv::Mat& bgr, float* inference_ms = nullptr);
 
 private:
-    TensorRTEngine engine_;
     ModelConfig config_;
+    TensorRTEngine engine_;
 };
 
 cv::Mat draw_detections(const cv::Mat& bgr, const std::vector<Detection>& detections,

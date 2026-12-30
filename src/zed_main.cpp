@@ -1,4 +1,5 @@
 #include "position.hpp"
+#include "parse_number.hpp"
 #include "sky_top.hpp"
 #include "yolo_seg.hpp"
 
@@ -6,6 +7,7 @@
 #include "ros_publisher.hpp"
 #endif
 
+#include <NvInferVersion.h>
 #include <sl/Camera.hpp>
 
 #include <nlohmann/json.hpp>
@@ -42,6 +44,7 @@ struct Options {
     int min_depth_points = 10;
     cube::TopConfig top;
     bool show_top_band = false;
+    bool check_only = false;
     bool no_jsonl = false;
     bool ros_publish = false;
     std::string ros_frame_id = "zed_left_camera_frame";
@@ -59,15 +62,17 @@ void usage(const char* program) {
         << "Usage: " << program << " --engine ENGINE --manifest model.yaml [options]\n"
         << "\nOptions:\n"
         << "  --output DIR              输出目录（默认 runs）\n"
-        << "  --depth-mode MODE         NEURAL/NEURAL_LIGHT/NEURAL_PLUS/QUALITY/PERFORMANCE/ULTRA\n"
+        << "  --depth-mode MODE         默认 NEURAL；可选 NEURAL_LIGHT/NEURAL_PLUS/QUALITY/PERFORMANCE/ULTRA\n"
+        << "                            NEURAL* 走 ZED AI 模块，需要与 ZED SDK 相同的 TensorRT 11\n"
         << "  --min-depth M             最小有效深度，默认 0.20 m\n"
         << "  --max-depth M             最大有效深度，默认 20.0 m\n"
         << "  --core-distance-ratio R   mask 中心区域比例，默认 0.25\n"
         << "  --min-depth-points N      最少有效深度点数，默认 10\n"
         << "  --top-band-ratio R        顶面统计带占方块高度比例，默认 0.20\n"
         << "  --red-dominance R         红色顶面阈值，默认 0.62\n"
-        << "  --blue-dominance R        蓝色顶面阈值，默认 0.38\n"
+        << "  --blue-dominance R        蓝顶允许的最大红色占比，默认 0.38\n"
         << "  --show-top-band           在画面中绘制顶面统计带\n"
+        << "  --check                   加载模型并做一次测试推理，不打开相机或发布消息\n"
         << "  --no-jsonl                不写 predictions.jsonl\n"
         << "  --ros-publish             发布 ROS 2 PoseArray 和 JSON 元数据\n"
         << "  --ros-frame-id ID         ROS frame_id，默认 zed_left_camera_frame\n"
@@ -110,34 +115,36 @@ Options parse_args(int argc, char** argv) {
     Options options;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
-        const auto value = [&](const char* name) -> std::string {
+        const auto value = [&]() -> std::string {
             if (i + 1 >= argc) {
-                throw std::runtime_error(std::string(name) + " 缺少参数值");
+                throw std::runtime_error(arg + " 缺少参数值");
             }
             return argv[++i];
         };
         if (arg == "--engine") {
-            options.engine = value("--engine");
+            options.engine = value();
         } else if (arg == "--manifest") {
-            options.manifest = value("--manifest");
+            options.manifest = value();
         } else if (arg == "--output") {
-            options.output_dir = value("--output");
+            options.output_dir = value();
         } else if (arg == "--depth-mode") {
-            options.depth_mode = value("--depth-mode");
+            options.depth_mode = value();
         } else if (arg == "--min-depth") {
-            options.min_depth_m = std::stof(value("--min-depth"));
+            options.min_depth_m = cube::parse_number<float>(arg, value());
         } else if (arg == "--max-depth") {
-            options.max_depth_m = std::stof(value("--max-depth"));
+            options.max_depth_m = cube::parse_number<float>(arg, value());
         } else if (arg == "--core-distance-ratio") {
-            options.core_distance_ratio = std::stof(value("--core-distance-ratio"));
+            options.core_distance_ratio = cube::parse_number<float>(arg, value());
         } else if (arg == "--min-depth-points") {
-            options.min_depth_points = std::stoi(value("--min-depth-points"));
+            options.min_depth_points = cube::parse_number<int>(arg, value());
         } else if (arg == "--top-band-ratio") {
-            options.top.top_band_ratio = std::stof(value("--top-band-ratio"));
+            options.top.top_band_ratio = cube::parse_number<float>(arg, value());
         } else if (arg == "--red-dominance") {
-            options.top.red_dominance = std::stof(value("--red-dominance"));
+            options.top.red_dominance = cube::parse_number<float>(arg, value());
         } else if (arg == "--blue-dominance") {
-            options.top.blue_dominance = std::stof(value("--blue-dominance"));
+            options.top.blue_dominance = cube::parse_number<float>(arg, value());
+        } else if (arg == "--check") {
+            options.check_only = true;
         } else if (arg == "--show-top-band") {
             options.show_top_band = true;
         } else if (arg == "--no-jsonl") {
@@ -145,11 +152,11 @@ Options parse_args(int argc, char** argv) {
         } else if (arg == "--ros-publish") {
             options.ros_publish = true;
         } else if (arg == "--ros-frame-id") {
-            options.ros_frame_id = value("--ros-frame-id");
+            options.ros_frame_id = value();
         } else if (arg == "--ros-pose-topic") {
-            options.ros_pose_topic = value("--ros-pose-topic");
+            options.ros_pose_topic = value();
         } else if (arg == "--ros-meta-topic") {
-            options.ros_meta_topic = value("--ros-meta-topic");
+            options.ros_meta_topic = value();
         } else if (arg == "--help" || arg == "-h") {
             usage(argv[0]);
             std::exit(0);
@@ -320,14 +327,31 @@ nlohmann::json frame_to_json(const std::vector<cube::Detection>& detections,
 }  // namespace
 
 int main(int argc, char** argv) {
-    sl::Camera camera;
     try {
         const Options options = parse_args(argc, argv);
+        const auto depth_mode = parse_depth_mode(options.depth_mode);
+#ifndef CUBE_ENABLE_ROS2
+        if (options.ros_publish)
+            throw std::runtime_error("当前构建未启用 ROS 2 发布，请安装 Humble 开发包后重新编译");
+#endif
+#if NV_TENSORRT_MAJOR < 11 && ZED_SDK_MAJOR_VERSION == 5 && ZED_SDK_MINOR_VERSION >= 5
+        if (upper(options.depth_mode).rfind("NEURAL", 0) == 0) {
+            throw std::runtime_error("本机 ZED NEURAL 深度需要 TensorRT 11，请重新编译或用 --depth-mode QUALITY");
+        }
+#endif
+        if (options.check_only) {
+            cube::YoloSegDetector detector(options.engine, options.manifest);
+            detector.infer(cv::Mat(720, 1280, CV_8UC3, cv::Scalar::all(114)));
+            std::cout << "TensorRT " << NV_TENSORRT_MAJOR << " 测试推理通过，ZED SDK "
+                      << sl::Camera::getSDKVersion() << "，未打开相机\n";
+            return 0;
+        }
 
+        sl::Camera camera;
         sl::InitParameters init;
         init.camera_resolution = sl::RESOLUTION::HD720;
         init.camera_fps = 30;
-        init.depth_mode = parse_depth_mode(options.depth_mode);
+        init.depth_mode = depth_mode;
         init.depth_minimum_distance = options.min_depth_m;
         init.depth_maximum_distance = options.max_depth_m;
         init.coordinate_units = sl::UNIT::METER;
@@ -364,11 +388,6 @@ int main(int argc, char** argv) {
         if (options.ros_publish) {
             ros_publisher = std::make_unique<cube::RosPublisher>(
                 options.ros_frame_id, options.ros_pose_topic, options.ros_meta_topic);
-        }
-#else
-        if (options.ros_publish) {
-            throw std::runtime_error(
-                "当前构建未启用 ROS 2 发布；请安装 ROS 2 Humble 开发包后重新编译");
         }
 #endif
 
@@ -469,6 +488,7 @@ int main(int argc, char** argv) {
                                   depth_ms, timing, total_ms, width, height);
                 jsonl_stream << record.dump() << '\n';
                 jsonl_stream.flush();
+                if (!jsonl_stream) throw std::runtime_error("JSONL 写入失败，请检查剩余空间");
             }
 
 #ifdef CUBE_ENABLE_ROS2
@@ -505,7 +525,6 @@ int main(int argc, char** argv) {
         }
         return 0;
     } catch (const std::exception& error) {
-        camera.close();
         cv::destroyAllWindows();
         std::cerr << "[ERROR] " << error.what() << '\n';
         return 1;

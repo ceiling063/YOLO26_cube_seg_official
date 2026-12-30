@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -u
 
-TRT_ROOT="${TENSORRT_ROOT:-/home/ceiling/tools/TensorRT-10.16.1}"
+TRT_ROOT="${TENSORRT_ROOT:-/usr/local/cuda-12.8}"
 ZED_ROOT="${ZED_ROOT:-/usr/local/zed}"
 
 section() {
@@ -16,7 +16,8 @@ nvidia-smi 2>&1 || true
 ls -l /dev/nvidia* 2>&1 || true
 
 section "CUDA compiler"
-nvcc --version 2>&1 || true
+NVCC="$(command -v nvcc || echo "${CUDA_HOME:-/usr/local/cuda}/bin/nvcc")"
+"$NVCC" --version 2>&1 || true
 
 section "OpenCV C++"
 pkg-config --modversion opencv4 2>&1 || true
@@ -32,34 +33,19 @@ ls -l /opt/ros/humble/share/geometry_msgs/cmake 2>&1 || true
 section "TensorRT C++ SDK"
 printf 'TRT_ROOT=%s\n' "${TRT_ROOT}"
 ls -l "${TRT_ROOT}/include/NvInfer.h" 2>&1 || true
-ls -l "${TRT_ROOT}/lib/libnvinfer.so" 2>&1 || true
-ls -l "${TRT_ROOT}/lib/libnvonnxparser.so" 2>&1 || true
-
-section "TensorRT Python"
-if [[ -f /home/ceiling/anaconda3/etc/profile.d/conda.sh ]]; then
-  # shellcheck disable=SC1091
-  source /home/ceiling/anaconda3/etc/profile.d/conda.sh
-  conda activate yolo_cu128 2>/dev/null || true
-fi
-python - <<'PY' 2>&1 || true
-try:
-    import tensorrt as trt
-    print("tensorrt", trt.__version__)
-    print("module", trt.__file__)
-except Exception as exc:
-    print("import tensorrt failed:", repr(exc))
-PY
+ls -l "${TRT_ROOT}"/lib*/libnvinfer.so 2>&1 || true
+ls -l "${TRT_ROOT}"/lib*/libnvonnxparser.so 2>&1 || true
+ls -l "${TRT_ROOT}"/lib*/libnvinfer_plugin.so 2>&1 || true
 
 section "ZED SDK"
 ls -ld "${ZED_ROOT}/include" "${ZED_ROOT}/lib" 2>&1 || true
 ls -l "${ZED_ROOT}/lib/libsl_zed.so" 2>&1 || true
-python - <<'PY' 2>&1 || true
-try:
-    import pyzed.sl as sl
-    print("pyzed OK", sl.__file__)
-except Exception as exc:
-    print("import pyzed.sl failed:", repr(exc))
-PY
+
+if [[ "${1:-}" == --python ]]; then
+  section "Optional Python packages (current environment)"
+  python3 -c 'import tensorrt as trt; print("TensorRT", trt.__version__, trt.__file__)' 2>&1 || true
+  python3 -c 'import pyzed.sl as sl; print("pyzed", sl.__file__)' 2>&1 || true
+fi
 
 section "ZED USB"
 lsusb 2>&1 | grep -i 2b03 || true
@@ -71,4 +57,4 @@ printf 'DISPLAY=%s\n' "${DISPLAY:-<unset>}"
 printf 'XDG_SESSION_TYPE=%s\n' "${XDG_SESSION_TYPE:-<unset>}"
 
 section "Camera users"
-ps -eo pid,comm,args | grep -Ei 'ZED|zed_wrapper|zed_video_recorder|yolo26_zed' | grep -v grep || true
+ps -eo pid,comm | grep -Ei 'zed' || true

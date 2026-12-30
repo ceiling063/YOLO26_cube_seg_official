@@ -4,7 +4,7 @@
 
 ## 输入与判断顺序
 
-`zed_main.cpp` 只对有实例掩膜的 `sky` 调用 `estimate_sky_top`。`yolo_seg.cpp` 已用 0.5 阈值生成与原图同尺寸的 `CV_8UC1` 二值掩膜。输入图像为 `CV_8UC3` BGR。没有掩膜时调用方返回 `UNKNOWN`。
+`zed_main.cpp` 只对有实例掩膜的 `sky` 调用 `estimate_sky_top`。第三版 `yolo_seg.cpp` 先去补边并按原图比例插值，再以 `logit > 0` 生成与原图同尺寸的 `CV_8UC1` 二值掩膜。输入图像为 `CV_8UC3` BGR。没有掩膜时调用方返回 `UNKNOWN`。
 
 1. 掩膜面积不足 120 px 时返回 `UNKNOWN`。否则取掩膜外接矩形上方 20%，只统计掩膜内像素。这是图像顶部采样带，不是三维顶面。
 2. 在局部区域内联合筛选 HSV 和 Lab。红色：H=0–13 或 165–179，S≥70，V≥35，Lab a≥138；蓝色：H=95–145，S≥65，V≥30，Lab b≤124。数值采用 OpenCV 8 位编码。默认做 3×3 开运算。
@@ -28,6 +28,6 @@
 
 替换源码后须重新编译目标程序。使用 `--show-top-band` 检查采样带，查看 `top_ms`（每帧所有 sky 累计），按远近、侧放、倾斜、遮挡和反光分别记录误判。用 `--top-band-ratio` 对比不同比例，每次只改一个变量。
 
-未合入的候选修改：把无明显左右分色的混色结果改为 `UNKNOWN`；大目标轻微腐蚀、小目标减弱去噪；按同一跟踪 ID 做三帧投票；ROS 元数据补充 `top_state_valid`。先用带朝向真值的数据评估各类召回率、误判率和拒判率，再决定是否采用。
+ROS 元数据已包含 `top_state_valid`。后续可评估混色拒判、按目标大小调整去噪和基于跟踪 ID 的三帧投票。先用带朝向真值的数据评估各类召回率、误判率和拒判率，再决定是否采用。
 
-如需回退，将工作区 `review/sky_top.original.cpp` 复制回项目 `src/sky_top.cpp` 并重新编译。工作区执行 `bash review/test.sh` 可比较备份与当前项目源码。
+在项目根目录执行 `bash tests/check.sh` 可复测红顶、蓝顶、侧面和空掩膜。`git log --oneline -- src/sky_top.cpp` 可查看仓库中保留的源码版本。

@@ -1,3 +1,5 @@
+#include "parse_number.hpp"
+
 #include <NvInfer.h>
 #include <NvInferPlugin.h>
 #include <NvInferVersion.h>
@@ -32,7 +34,8 @@ struct Options {
 
 void usage(const char* program) {
     std::cout << "Usage: " << program
-              << " --onnx MODEL.onnx --engine MODEL.engine [--workspace-mb 2048] [--no-fp16]\n";
+              << " --onnx MODEL.onnx --engine MODEL.engine [--workspace-mb 2048] [--no-fp16]\n"
+              << "  TensorRT 11 强类型网络：精度由 ONNX 张量类型决定，--no-fp16 仅对 TensorRT 10 生效\n";
 }
 
 Options parse_args(int argc, char** argv) {
@@ -50,7 +53,7 @@ Options parse_args(int argc, char** argv) {
         } else if (arg == "--engine") {
             options.engine = value("--engine");
         } else if (arg == "--workspace-mb") {
-            const std::size_t mb = static_cast<std::size_t>(std::stoull(value("--workspace-mb")));
+            const auto mb = cube::parse_number<std::size_t>(arg, value("--workspace-mb"));
             if (!mb || mb > std::numeric_limits<std::size_t>::max() / 1048576)
                 throw std::runtime_error("--workspace-mb 超出有效范围");
             options.workspace_bytes = mb * 1024ULL * 1024ULL;
@@ -112,6 +115,12 @@ int main(int argc, char** argv) {
         }
         config->setMemoryPoolLimit(nvinfer1::MemoryPoolType::kWORKSPACE,
                                    options.workspace_bytes);
+#if NV_TENSORRT_MAJOR >= 11
+        // TensorRT 11 强类型网络：精度由 ONNX 张量类型决定，没有 kFP16 flag。
+        // FP32 ONNX → FP32/TF32（默认允许 TF32）；FP16 ONNX → FP16。
+        std::cout << "Precision: 由 ONNX 张量类型决定（TensorRT 11 强类型网络）\n";
+        (void)options.fp16;
+#else
         if (options.fp16) {
             if (builder->platformHasFastFp16()) {
                 config->setFlag(nvinfer1::BuilderFlag::kFP16);
@@ -122,6 +131,7 @@ int main(int argc, char** argv) {
         } else {
             std::cout << "Precision: default\n";
         }
+#endif
 
         std::unique_ptr<nvinfer1::IHostMemory> serialized(
             builder->buildSerializedNetwork(*network, *config));

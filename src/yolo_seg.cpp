@@ -74,9 +74,8 @@ const TensorOutput& find_output(const std::vector<TensorOutput>& outputs, size_t
 
 YoloSegDetector::YoloSegDetector(const std::string& engine_path,
                                  const std::string& manifest_path)
-    : engine_(engine_path), config_(load_model_config(manifest_path)) {
-    if (config_.classes.size() != 3 || config_.imgsz != engine_.input_width() ||
-        config_.imgsz != engine_.input_height()) {
+    : config_(load_model_config(manifest_path)), engine_(engine_path) {
+    if (config_.imgsz != engine_.input_width() || config_.imgsz != engine_.input_height()) {
         throw std::runtime_error("model.yaml 与 engine 输入不匹配");
     }
 }
@@ -144,58 +143,55 @@ std::vector<Detection> YoloSegDetector::infer(const cv::Mat& bgr, float* inferen
             })) kept.push_back(box);
     }
 
-    constexpr int kInput = 640;
-    constexpr int kProtoSize = 160;
-    constexpr float kScale = static_cast<float>(kProtoSize) / kInput;
+    // 与整图去补边、双线性上采样后按框裁剪使用同一套像素中心坐标。
+    constexpr int side = 160;
+    const float gain = float(side) / std::max(bgr.cols, bgr.rows);
+    const int pw = std::max(1, cvRound(bgr.cols * gain));
+    const int ph = std::max(1, cvRound(bgr.rows * gain));
+    const int dx = bgr.cols / pw, dy = bgr.rows / ph;
+    const bool aligned = dx * pw == bgr.cols && dy * ph == bgr.rows;
     std::vector<Detection> result;
+    result.reserve(kept.size());
     for (const Candidate& candidate : kept) {
         const auto box = candidate.box & image;
-        const int x1 = static_cast<int>(box.x), y1 = static_cast<int>(box.y);
-        const int x2 = std::max(x1 + 1, static_cast<int>(box.x + box.width));
-        const int y2 = std::max(y1 + 1, static_cast<int>(box.y + box.height));
-        const int px1 = std::clamp(static_cast<int>(std::floor(x1 * kScale)), 0, kProtoSize - 1);
-        const int py1 = std::clamp(static_cast<int>(std::floor(y1 * kScale)), 0, kProtoSize - 1);
-        const int px2 = std::clamp(static_cast<int>(std::ceil(x2 * kScale)), px1 + 1,
-                                   kProtoSize);
-        const int py2 = std::clamp(static_cast<int>(std::ceil(y2 * kScale)), py1 + 1,
-                                   kProtoSize);
+        const auto restore = [&](cv::Point2f p) {
+            return (p - image.tl()) / input.box.gain;
+        };
+        const cv::Rect2f bounds = cv::Rect2f(restore(box.tl()), restore(box.br())) &
+                                  cv::Rect2f(0, 0, bgr.cols, bgr.rows);
+        const cv::Rect roi(cv::Point(cvCeil(bounds.x), cvCeil(bounds.y)),
+                           cv::Point(std::min(bgr.cols, cvCeil(bounds.br().x)),
+                                     std::min(bgr.rows, cvCeil(bounds.br().y))));
+        if (roi.empty()) continue;
 
-        float coeffs[kProtos];
-        for (int c = 0; c < kProtos; ++c)
-            coeffs[c] = prediction(4 + kClasses + c, candidate.index);
-        cv::Mat mask_prob(py2 - py1, px2 - px1, CV_32F);
-        for (int y = 0; y < mask_prob.rows; ++y) {
-            for (int x = 0; x < mask_prob.cols; ++x) {
-                const int index = (py1 + y) * kProtoSize + px1 + x;
-                float value = 0.0F;
-                for (int c = 0; c < kProtos; ++c) {
-                    value += coeffs[c] *
-                             proto.data[static_cast<size_t>(c) * kProtoSize * kProtoSize + index];
-                }
-                mask_prob.at<float>(y, x) = 1.0F / (1.0F + std::exp(-value));
+        // HD720 每个原型像素对应 8×8 原图像素。保留插值所需的邻域，
+        // 以原比例放大后再裁框。非整数比例使用完整有效区域，避免错位。
+        const int x0 = aligned ? std::max(0, roi.x / dx - 1) : 0;
+        const int y0 = aligned ? std::max(0, roi.y / dy - 1) : 0;
+        const int x1 = aligned ? std::min(pw, (roi.br().x - 1) / dx + 2) : pw;
+        const int y1 = aligned ? std::min(ph, (roi.br().y - 1) / dy + 2) : ph;
+        cv::Mat logits = cv::Mat::zeros(y1 - y0, x1 - x0, CV_32F);
+        const int start = ((side - ph) / 2 + y0) * side + (side - pw) / 2 + x0;
+        for (int c = 0; c < kProtos; ++c) {
+            const float weight = prediction(4 + kClasses + c, candidate.index);
+            const auto* plane = proto.data.data() + c * side * side + start;
+            for (int y = 0; y < logits.rows; ++y) {
+                auto* row = logits.ptr<float>(y);
+                for (int x = 0; x < logits.cols; ++x) row[x] += weight * plane[y * side + x];
             }
         }
+        cv::Mat resized;
+        const cv::Size size = aligned ? cv::Size(logits.cols * dx, logits.rows * dy) : bgr.size();
+        cv::resize(logits, resized, size);
 
         Detection detection;
         detection.class_id = candidate.class_id;
         detection.class_name = class_name(config_, candidate.class_id);
         detection.score = candidate.score;
-        detection.box_xyxy = cv::Rect2f(
-            (x1 - input.box.pad_x) / input.box.gain,
-            (y1 - input.box.pad_y) / input.box.gain,
-            (x2 - x1) / input.box.gain, (y2 - y1) / input.box.gain);
-
-        const int bx = std::clamp(static_cast<int>(detection.box_xyxy.x), 0, bgr.cols - 1);
-        const int by = std::clamp(static_cast<int>(detection.box_xyxy.y), 0, bgr.rows - 1);
-        const int bw = std::clamp(static_cast<int>(std::ceil(detection.box_xyxy.width)), 1,
-                                  bgr.cols - bx);
-        const int bh = std::clamp(static_cast<int>(std::ceil(detection.box_xyxy.height)), 1,
-                                  bgr.rows - by);
-        cv::Mat resized;
-        cv::resize(mask_prob, resized, cv::Size(bw, bh));
+        detection.box_xyxy = bounds;
         detection.object_mask = cv::Mat::zeros(bgr.size(), CV_8UC1);
-        cv::Mat target = detection.object_mask(cv::Rect(bx, by, bw, bh));
-        cv::compare(resized, 0.5F, target, cv::CMP_GT);
+        cv::Mat target = detection.object_mask(roi);
+        cv::compare(resized(roi - cv::Point(x0 * dx, y0 * dy)), 0.0F, target, cv::CMP_GT);
         detection.has_mask = cv::countNonZero(target) > 0;
         result.push_back(std::move(detection));
     }

@@ -110,21 +110,25 @@ struct TensorRTEngine::Impl {
         }
         check_cuda(cudaStreamCreate(&stream), "cudaStreamCreate");
 
+        int inputs = 0;
         for (int i = 0; i < engine->getNbIOTensors(); ++i) {
             Binding& binding = bindings.emplace_back();
-            binding.name = engine->getIOTensorName(i);
-            binding.input =
-                engine->getTensorIOMode(binding.name.c_str()) == nvinfer1::TensorIOMode::kINPUT;
-            if (engine->getTensorDataType(binding.name.c_str()) != nvinfer1::DataType::kFLOAT) {
-                throw std::runtime_error("当前实现只支持 float32 tensor");
+            const char* name = engine->getIOTensorName(i);
+            binding.name = name;
+            binding.input = engine->getTensorIOMode(name) == nvinfer1::TensorIOMode::kINPUT;
+            if (engine->getTensorDataType(name) != nvinfer1::DataType::kFLOAT ||
+                engine->getTensorFormat(name) != nvinfer1::TensorFormat::kLINEAR ||
+                engine->getTensorLocation(name) != nvinfer1::TensorLocation::kDEVICE) {
+                throw std::runtime_error("仅支持 GPU 上线性布局的 float32 张量: " + binding.name);
             }
 
-            const nvinfer1::Dims dims = engine->getTensorShape(binding.name.c_str());
+            const nvinfer1::Dims dims = engine->getTensorShape(name);
             for (int d = 0; d < dims.nbDims; ++d) {
                 binding.shape.push_back(dims.d[d]);
             }
             binding.volume = volume(binding.shape);
             if (binding.input) {
+                ++inputs;
                 if (binding.shape != std::vector<int64_t>{1, 3, 640, 640}) {
                     throw std::runtime_error("engine 输入必须是 [1,3,640,640]");
                 }
@@ -132,9 +136,11 @@ struct TensorRTEngine::Impl {
                 height = 640;
             }
             check_cuda(cudaMalloc(&binding.device, binding.volume * sizeof(float)), "cudaMalloc");
-            if (!context->setTensorAddress(binding.name.c_str(), binding.device))
+            if (!context->setTensorAddress(name, binding.device))
                 throw std::runtime_error("绑定 tensor 失败: " + binding.name);
         }
+        if (inputs != 1 || bindings.size() != 3)
+            throw std::runtime_error("分割引擎必须有一个输入和两个输出");
     }
 
     std::vector<TensorOutput> run(const std::vector<float>& input_chw) {
@@ -149,6 +155,7 @@ struct TensorRTEngine::Impl {
         }
 
         std::vector<TensorOutput> outputs;
+        outputs.reserve(2);
         for (Binding& binding : bindings) {
             if (binding.input) {
                 continue;

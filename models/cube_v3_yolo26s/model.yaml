@@ -1,0 +1,13 @@
+model_version: cube_v3_yolo26s
+task: segment
+imgsz: 640
+classes:
+  0: blue
+  1: red
+  2: sky
+conf: 0.85
+iou: 0.5
+preprocess: letterbox
+color_order: RGB
+normalize: 0-1
+dataset_version: cube_dataset_v3

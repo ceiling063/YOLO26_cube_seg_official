@@ -9,8 +9,8 @@ ZED 左目图像 + 深度/XYZ 点云
 → 天空方块顶面颜色/朝向判断
 → 可见表面米制三维坐标 XYZ
 → OpenCV 叠加显示（mask、顶面状态、可选顶面统计带、XYZ 标签）
-→ runs/realtime.avi
-→ runs/predictions.jsonl
+→ runs/cube_v3_yolo26s/<时间戳>/realtime.avi
+→ runs/cube_v3_yolo26s/<时间戳>/predictions.jsonl
 → 可选 ROS 2 PoseArray + JSON 元数据发布
 ```
 
@@ -33,6 +33,7 @@ YOLO26_cube_seg_official/
 ├── include/
 │   ├── deploy_types.hpp
 │   ├── model_config.hpp
+│   ├── parse_number.hpp
 │   ├── tensorrt_engine.hpp
 │   ├── yolo_seg.hpp
 │   ├── sky_top.hpp
@@ -41,6 +42,7 @@ YOLO26_cube_seg_official/
 ├── src/
 │   ├── onnx_to_engine.cpp    # ONNX → TensorRT engine
 │   ├── tensorrt_engine.cpp   # engine 加载和推理
+│   ├── model_config.cpp      # 模型输入、类别和阈值检查
 │   ├── yolo_seg.cpp          # 预处理、解码、NMS、mask、叠加绘制
 │   ├── sky_top.cpp           # 顶面红/蓝/侧面判断
 │   ├── position.cpp          # ZED XYZ 点云三维坐标估计
@@ -51,7 +53,7 @@ YOLO26_cube_seg_official/
 │   ├── build_engine_cpp.sh
 │   ├── run_zed.sh
 │   └── check_env.sh
-└── models/cube_v1/
+└── models/cube_v3_yolo26s/
 ```
 
 ## 编译
@@ -61,11 +63,10 @@ cd /home/ceiling/桌面/YOLO26_cube_seg_official
 bash scripts/build.sh
 ```
 
-不需要激活 conda。C++ 工程链接：
+本机使用 g++ 11 编译 C++17，构建和运行均无需激活 Conda。`bash scripts/check_env.sh` 检查本机 C++ 部署环境，添加 `--python` 时才额外检查当前 Python 包。工程默认链接以下目录的库。
 
 ```text
-/home/ceiling/tools/TensorRT-10.16.1
-/usr/local/cuda-12.8
+/usr/local/cuda-12.8  (TensorRT 11, 与 ZED SDK 同版本)
 /usr/local/zed
 ```
 
@@ -75,18 +76,24 @@ bash scripts/build.sh
 
 ## 构建 Engine
 
+本机已有第三版引擎，日常实测可直接跳至下一节。
+
 ```bash
 bash scripts/build_engine_cpp.sh --workspace-mb 4096
 ```
 
-默认：
+默认（TRT 11 强类型，精度由 ONNX 决定）：
 
 ```text
-ONNX:   models/cube_v1/best.onnx
-Engine: models/cube_v1/best_fp16.engine
+ONNX:   models/cube_v3_yolo26s/best_fp16.onnx  → FP16 engine（推荐）
+Engine: models/cube_v3_yolo26s/best_fp16.engine
 ```
 
+FP32/TF32：`ONNX=$PWD/models/cube_v3_yolo26s/best.onnx ENGINE=$PWD/models/cube_v3_yolo26s/best.engine bash scripts/build_engine_cpp.sh --workspace-mb 4096`
+
 ## ZED 实时检测
+
+启动前可用 `bash scripts/run_zed.sh --check` 查看显卡和 USB 状态，并通过第三版引擎推理一张灰图。自检无需接入相机，也不写录像或发布 ROS 2 消息。接入 ZED 后，在项目根目录执行以下命令启动实测。
 
 ```bash
 bash scripts/run_zed.sh
@@ -94,12 +101,12 @@ bash scripts/run_zed.sh
 
 默认已启用：
 
-- ZED 深度（默认 `NEURAL`）和 XYZ 点云；
+- ZED 深度（默认 `NEURAL`，TensorRT 11）和 XYZ 点云；
 - `sky` 方块顶面状态判断；
 - 所有目标 mask 中心区域的三维坐标估计；
 - 画面显示顶面状态和 `XYZ ±x ±y ±z m`；
-- 自动录像 `runs/realtime.avi`；
-- 逐帧 JSONL `runs/predictions.jsonl`。
+- 自动录像 `runs/cube_v3_yolo26s/<时间戳>/realtime.avi`；
+- 逐帧 JSONL `runs/cube_v3_yolo26s/<时间戳>/predictions.jsonl`。
 
 常用选项：
 
@@ -107,8 +114,8 @@ bash scripts/run_zed.sh
 # 在画面中画出顶面统计带
 bash scripts/run_zed.sh --show-top-band
 
-# 切换 ZED 深度模式
-bash scripts/run_zed.sh --depth-mode NEURAL_LIGHT
+# 切换 ZED 深度模式（TRT 11 下 NEURAL 可用）
+bash scripts/run_zed.sh --depth-mode NEURAL
 
 # 不写 JSONL
 bash scripts/run_zed.sh --no-jsonl
@@ -126,12 +133,11 @@ bash scripts/run_zed.sh --ros-publish
 ```text
 RED_TOP    红色顶面朝上
 BLUE_TOP   蓝色顶面朝上
-SIDE_TOP   顶面左右半区红蓝明显相反，判为侧面朝上
+SIDE_TOP   顶面左右半区红蓝明显相反，或两色占比接近
 UNKNOWN    像素覆盖不足或没有实例 mask
 ```
 
-对应阈值可通过 `--top-band-ratio`、`--red-dominance`、`--blue-dominance`
-调整。
+`--top-band-ratio` 调整统计带高度。两个颜色阈值都针对红色占比。红色占比 ≥ `--red-dominance`（默认 0.62）判红顶，≤ `--blue-dominance`（默认 0.38）判蓝顶。左右明显分色时优先判为 `SIDE_TOP`。
 
 ### 三维坐标
 
@@ -180,8 +186,8 @@ output1:
   [1, 32, 160, 160] = mask prototypes
 ```
 
-## 已知事项
+## 切换模型与保存结果
 
-- 运行完整链路需要可用的 NVIDIA GPU、ZED SDK 和 ZED 相机。
-- 每次运行都会覆盖 `runs/realtime.avi` 和 `runs/predictions.jsonl`。
-- `model.yaml` 中 `dataset_version: cube_dataset_pending` 当前不影响推理。
+默认引擎为 `models/cube_v3_yolo26s/best_fp16.engine`。在项目根目录执行 `MODEL_DIR="$PWD/models/cube_v2_yolo26s" bash scripts/run_zed.sh --show-top-band` 可临时切换第二版，程序会同时选择对应的 model.yaml。
+
+启动脚本默认按模型名和启动时间分目录保存结果。手动指定 `OUTPUT_DIR` 或 `--output` 时请使用空目录。直接运行 C++ 二进制会跳过脚本的同名文件保护。
