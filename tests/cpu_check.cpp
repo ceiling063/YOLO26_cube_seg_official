@@ -10,6 +10,13 @@
 #include <limits>
 
 namespace cube {
+// 12 倍插值时，部分像素刚好位于正负分界处。
+cv::Mat stripes() {
+    cv::Mat m(160,160,CV_32F,cv::Scalar(23));
+    for (int x=0; x<m.cols; x+=2) m.col(x).setTo(-1);
+    return m;
+}
+
 struct TensorRTEngine::Impl {};
 TensorRTEngine::TensorRTEngine(const std::string&) {}
 TensorRTEngine::~TensorRTEngine() = default;
@@ -30,6 +37,9 @@ std::vector<TensorOutput> TensorRTEngine::infer(const std::vector<float>& input)
     };
     box(0,100,250,0); box(1,125,250,0); box(2,150,250,0); // A 压 B，B 不能再压 C
     box(3,100,250,1); // 跨类保留
+    pred.data[7*8400+3] = 0;
+    pred.data[9*8400+3] = 1;
+    stripes().copyTo(cv::Mat(160,160,CV_32F,proto.data.data()+2*160*160));
     box(4,100,60,2);  // 完全位于补边
     box(5,400,140,2); // 顶部只剩一半
     // 小数坐标、未对齐原型网格的框。第二个原型在第 68 行变为正值。
@@ -58,6 +68,12 @@ int main(int argc, char** argv) {
     assert(det[3].box_xyxy.y == 0 && cv::countNonZero(det[3].object_mask) == 20000);
     assert(cv::boundingRect(det[4].object_mask) == cv::Rect(501,264,200,157));
     assert(cv::countNonZero(det[4].object_mask) == 200*157);
+
+    const auto hd = detector.infer(cv::Mat(1080,1920,CV_8UC3,cv::Scalar(0,0,255)));
+    cv::Mat ref;
+    cv::resize(cube::stripes().rowRange(35,125),ref,{1920,1080});
+    const cv::Rect roi(150,180,300,300);
+    assert(hd.size()==5 && cv::norm(hd[2].object_mask(roi),ref(roi)>0,cv::NORM_INF)==0);
 
     cv::Mat image(100,100,CV_8UC3,cv::Scalar(0,0,255));
     cv::Mat full(100,100,CV_8U,cv::Scalar(255));

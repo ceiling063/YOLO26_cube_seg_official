@@ -149,7 +149,9 @@ std::vector<Detection> YoloSegDetector::infer(const cv::Mat& bgr, float* inferen
     const int pw = std::max(1, cvRound(bgr.cols * gain));
     const int ph = std::max(1, cvRound(bgr.rows * gain));
     const int dx = bgr.cols / pw, dy = bgr.rows / ph;
-    const bool aligned = dx * pw == bgr.cols && dy * ph == bgr.rows;
+    // 仅在缩放倍数为 2 的整数次幂时局部插值，避免坐标舍入改变临界像素。
+    const bool aligned = dx * pw == bgr.cols && dy * ph == bgr.rows &&
+                         (dx & (dx - 1)) == 0 && (dy & (dy - 1)) == 0;
     std::vector<Detection> result;
     result.reserve(kept.size());
     for (const Candidate& candidate : kept) {
@@ -164,8 +166,7 @@ std::vector<Detection> YoloSegDetector::infer(const cv::Mat& bgr, float* inferen
                                      std::min(bgr.rows, cvCeil(bounds.br().y))));
         if (roi.empty()) continue;
 
-        // HD720 每个原型像素对应 8×8 原图像素。保留插值所需的邻域，
-        // 以原比例放大后再裁框。非整数比例使用完整有效区域，避免错位。
+        // HD720 每个原型像素对应 8×8 原图像素，局部放大时保留插值所需的邻域。
         const int x0 = aligned ? std::max(0, roi.x / dx - 1) : 0;
         const int y0 = aligned ? std::max(0, roi.y / dy - 1) : 0;
         const int x1 = aligned ? std::min(pw, (roi.br().x - 1) / dx + 2) : pw;
